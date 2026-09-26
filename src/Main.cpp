@@ -68,8 +68,10 @@ bool vehicle_Repair_Flag{};
 
 // Player Fly/No Clip
 bool pFly_Flag = false;
+float playerSpeed{ 0.3f };
 // Vehicle Fly/No Clip
 bool vFly_Flag = false;
+float vehicleSpeed{ 0.3f };
 
 // Freeze Rotation (top of function) hook
 bool rotation_Flag{};
@@ -183,7 +185,7 @@ namespace mem
 
 void PlayerFly_Function()
 {
-	float speed{ 0.5f };   // for coords
+	float currentSpeed = playerSpeed;   // for coords
 	//float speed2{ 0.02f };  // for z vel
 	uintptr_t playerX = mem::FindAddress(moduleBase + 0x53EB720, { 0x18, 0x30 });
 	uintptr_t playerY = mem::FindAddress(moduleBase + 0x53EB720, { 0x18, 0x34 });
@@ -193,17 +195,17 @@ void PlayerFly_Function()
 	uintptr_t Yaw_VectorY = mem::FindAddress(moduleBase + 0x50695B4, { });
 	uintptr_t AddrPlayerState = mem::FindAddress(moduleBase + 0x53EB720, { 0x600 });
 		
-	if (GetAsyncKeyState('T'))  // Speed up
+	if (GetAsyncKeyState('T') & 0x8000)  // Speed up
 	{
-		speed = 2.0f;
+		currentSpeed = playerSpeed * 2.0f;
 		//speed2 = 0.25f;
 	}
-	else if (GetAsyncKeyState('G'))  // Slow down
+	else if (GetAsyncKeyState('G') & 0x8000)  // Slow down
 	{
-		speed = 0.09f;
+		currentSpeed = playerSpeed / 2.0f;
 	}
 
-	if (GetAsyncKeyState(VK_LSHIFT))  // Forwards
+	if (GetAsyncKeyState(VK_LSHIFT) & 0x8000)  // Forwards
 	{
 		if (playerX && playerY && Yaw_VectorX && Yaw_VectorY)
 		{
@@ -216,8 +218,8 @@ void PlayerFly_Function()
 			float posx = *(float*)(uintptr_t)(playerX);
 			float posy = *(float*)(uintptr_t)(playerY);
 
-			*(float*)((uintptr_t)playerX) = posx + speed * vectorx;
-			*(float*)((uintptr_t)playerY) = posy + speed * vectory;
+			*(float*)((uintptr_t)playerX) = posx + currentSpeed * vectorx;
+			*(float*)((uintptr_t)playerY) = posy + currentSpeed * vectory;
 		}
 	}
 	//else  // freeze momentum when not moving
@@ -241,7 +243,7 @@ void PlayerFly_Function()
 		}
 	}
 
-	if (GetAsyncKeyState('Q'))  // Upwards
+	if (GetAsyncKeyState('Q') & 0x8000)  // Upwards
 	{
 		if (playerZ)
 		{
@@ -252,11 +254,11 @@ void PlayerFly_Function()
 			//}
 
 			float posz = *(float*)((uintptr_t)playerZ);
-			*(float*)((uintptr_t)playerZ) = posz + speed;
+			*(float*)((uintptr_t)playerZ) = posz + currentSpeed;
 		}
 	}
 	
-	if (GetAsyncKeyState(VK_CAPITAL))  // Downwards
+	if (GetAsyncKeyState(VK_CAPITAL) & 0x8000)  // Downwards
 	{
 		if (velocityZ)
 		{
@@ -267,14 +269,14 @@ void PlayerFly_Function()
 			//}
 
 			float velz = *(float*)((uintptr_t)velocityZ);
-			*(float*)((uintptr_t)velocityZ) = velz - speed;
+			*(float*)((uintptr_t)velocityZ) = velz - currentSpeed;
 		}
 	}
 }
 
 void VehicleFly_Function()
 {
-	float speed{ 0.4f };   // for coords
+	float currentSpeed = vehicleSpeed;   // for coords
 	//float speed2{ 0.02f };  // for z vel
 	uintptr_t vehicleX = mem::FindAddress(moduleBase + 0x53CFB88, { 0x18, 0x30 });
 	uintptr_t vehicleY = mem::FindAddress(moduleBase + 0x53CFB88, { 0x18, 0x34 });
@@ -283,17 +285,17 @@ void VehicleFly_Function()
 	uintptr_t Yaw_VectorX = mem::FindAddress(moduleBase + 0x50695B0, { });
 	uintptr_t Yaw_VectorY = mem::FindAddress(moduleBase + 0x50695B4, { });
 	
-	if (GetAsyncKeyState('T'))  // Speed up
+	if (GetAsyncKeyState('T') & 0x8000)  // Speed up
 	{
-		speed = 2.0f;
+		currentSpeed = vehicleSpeed * 2.0f;
 		//speed2 = 0.25f;
 	}
-	else if (GetAsyncKeyState('G'))  // Slow down
+	else if (GetAsyncKeyState('G') & 0x8000)  // Slow down
 	{
-		speed = 0.1f;
+		currentSpeed = vehicleSpeed / 2.0f;
 	}
 
-	if (GetAsyncKeyState(VK_LSHIFT))  // Forwards
+	if (GetAsyncKeyState(VK_LSHIFT) & 0x8000)  // Forwards
 	{
 		if (vehicleX && vehicleY && Yaw_VectorX && Yaw_VectorY)
 		{
@@ -303,8 +305,8 @@ void VehicleFly_Function()
 			float posx = *(float*)(uintptr_t)(vehicleX);
 			float posy = *(float*)(uintptr_t)(vehicleY);
 
-			*(float*)((uintptr_t)vehicleX) = posx + speed * vectorx;
-			*(float*)((uintptr_t)vehicleY) = posy + speed * vectory;
+			*(float*)((uintptr_t)vehicleX) = posx + currentSpeed * vectorx;
+			*(float*)((uintptr_t)vehicleY) = posy + currentSpeed * vectory;
 		}
 	}
 	
@@ -317,21 +319,21 @@ void VehicleFly_Function()
 		}
 	}
 
-	if (GetAsyncKeyState(VK_SPACE))  // Upwards
+	if (GetAsyncKeyState(VK_SPACE) & 0x8000)  // Upwards
 	{
 		if (vehicleZ)
 		{
 			float posz = *(float*)((uintptr_t)vehicleZ);
-			*(float*)((uintptr_t)vehicleZ) = posz + speed;
+			*(float*)((uintptr_t)vehicleZ) = posz + currentSpeed;
 		}
 	}
 
-	if (GetAsyncKeyState(VK_CAPITAL))  // Downwards
+	if (GetAsyncKeyState(VK_CAPITAL) & 0x8000)  // Downwards
 	{
 		if (VehicleVelocityZ)
 		{
 			float velz = *(float*)((uintptr_t)VehicleVelocityZ);
-			*(float*)((uintptr_t)VehicleVelocityZ) = velz - speed;
+			*(float*)((uintptr_t)VehicleVelocityZ) = velz - currentSpeed;
 		}
 	}
 }
@@ -3335,6 +3337,14 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					HelpMarker("Player Fly/No Clip controls: \nForwards - Left Shift key\nUpwards - Q key\nDownwards - Caps Lock key\nSpeed up - T key\nSlow down - G key\n\nBest not to be moving player when launching yourself Upwards from ground because it adds momentum and messes with the camera. Afterwards, once you are successfully in the air, you can use the hotkeys simultaneously to your liking. Don't use during in-game cutscenes or you can get stuck.");
 					align_text("Numpad 6", ImGui::GetContentRegionAvail().x);
 
+					if (pFly_Flag)
+					{
+						ImGui::Text("Player Speed Modifier");
+						ImGui::SameLine();
+						ImGui::SetNextItemWidth(400.0f * scale);
+						ImGui::SliderFloat("##PlayerSpeedSlider", &playerSpeed, 0.05f, 3.0f, "%.2f");
+					}
+
 					if (ImGui::Checkbox("Vehicle Fly/No Clip", &vFly_Flag))
 					{
 						PlayToggleSound(vFly_Flag);
@@ -3342,6 +3352,14 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					ImGui::SameLine();
 					HelpMarker("Vehicle Fly/No Clip controls: \nForwards - Left Shift key\nUpwards - Spacebar key\nDownwards - Caps Lock key\nSpeed up - T key\nSlow down - G key\n\nBest not to be moving vehicle when launching yourself Upwards from ground because it adds momentum and messes with the camera. Afterwards, once you are successfully in the air, you can use the hotkeys simultaneously to your liking. Use with Freeze Vehicle Rotation to do missions more easily. Don't use during in-game cutscenes or you can get stuck. Also, I know it says No-Clip, but it can act a bit wonky if you go through buildings, so try not to do that too much.");
 					align_text("Numpad 7", ImGui::GetContentRegionAvail().x);
+
+					if (vFly_Flag)
+					{
+						ImGui::Text("Vehicle Speed Modifier");
+						ImGui::SameLine();
+						ImGui::SetNextItemWidth(400.0f * scale);
+						ImGui::SliderFloat("##VehicleSpeedSlider", &vehicleSpeed, 0.05f, 3.0f, "%.2f");
+					}
 
 					if (ImGui::Checkbox("Freeze Vehicle Rotation", &rotation_Flag))
 					{
