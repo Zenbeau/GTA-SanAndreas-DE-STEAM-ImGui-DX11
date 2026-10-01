@@ -1,4 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
+#include "TrainerLog.h"
 #include "../ext/MinHook/MinHook.h"
 #if _WIN64 
 #pragma comment(lib, "../ext/MinHook/libMinHook.x64.lib")
@@ -7,6 +8,7 @@
 #endif
 
 #include "../ext/ImGui/imgui.h"
+#include "../ext/ImGui/imgui_internal.h"
 #include "../ext/ImGui/imgui_impl_win32.h"
 #include "../ext/ImGui/imgui_impl_dx11.h"
 #include <d3d11.h>
@@ -26,6 +28,12 @@ HINSTANCE dll_handle;
 
 bool ShowMenu = false; // used to toggle menu
 bool Detach_ImGui = false;
+
+// boolean checks to avoid 0x8000 hotkeys from spamming
+bool insertLast = false;
+bool num0Last = false, num1Last = false, num2Last = false, num3Last = false, num4Last = false;
+bool num5Last = false, num6Last = false, num7Last = false, num8Last = false, num9Last = false;
+bool f6Last = false, f7Last = false;
 
 // Gets "SanAndreas.exe" base module address
 HMODULE hModule = GetModuleHandle(NULL);
@@ -131,7 +139,7 @@ bool Far_Hook(void* hookAddress, void* functionA, size_t len)
 	}
 
 	DWORD protection;
-	VirtualProtect(hookAddress, len, PAGE_EXECUTE_READWRITE, &protection);
+	TRAINER_LOG_WIN32("VirtualProtect", VirtualProtect(hookAddress, len, PAGE_EXECUTE_READWRITE, &protection));
 
 	memset(hookAddress, 0x00, len);
 
@@ -146,7 +154,7 @@ bool Far_Hook(void* hookAddress, void* functionA, size_t len)
 	}
 
 	DWORD temp;
-	VirtualProtect(hookAddress, len, protection, &temp);
+	TRAINER_LOG_WIN32("VirtualProtect", VirtualProtect(hookAddress, len, protection, &temp));
 
 	return true;
 }
@@ -155,12 +163,12 @@ bool Far_Hook(void* hookAddress, void* functionA, size_t len)
 void setmemory_back(void* AddressHere, BYTE* value, unsigned int Length)
 {
 	DWORD Protector;
-	VirtualProtect(AddressHere, Length, PAGE_EXECUTE_READWRITE, &Protector);
+	TRAINER_LOG_WIN32("VirtualProtect", VirtualProtect(AddressHere, Length, PAGE_EXECUTE_READWRITE, &Protector));
 
 	memcpy(AddressHere, value, Length); // No need to cast value to BYTE*
 
 	DWORD Temporary;
-	VirtualProtect(AddressHere, Length, Protector, &Temporary);
+	TRAINER_LOG_WIN32("VirtualProtect", VirtualProtect(AddressHere, Length, Protector, &Temporary));
 }
 
 namespace mem
@@ -2371,10 +2379,64 @@ ResizeBuffers p_resizebuffers_target; //New
 HWND window = NULL;
 bool get_present_pointer()
 {
+	// ASI loading can happen before the game has a foreground window.
+	// Use an owned, hidden window only to discover the DXGI implementation.
+	WNDCLASSEXW probeClass{};
+	probeClass.cbSize = sizeof(probeClass);
+	probeClass.lpfnWndProc = DefWindowProcW;
+	probeClass.hInstance = dll_handle;
+	probeClass.lpszClassName = L"ImGuiTrainer_DX11Probe";
+	if (!TRAINER_LOG_WIN32("RegisterClassExW", RegisterClassExW(&probeClass)))
+		return false;
+
+	HWND probeWindow = TRAINER_LOG_WIN32("CreateWindowExW", CreateWindowExW(0, probeClass.lpszClassName, L"",
+		WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, nullptr, nullptr, dll_handle, nullptr));
+	if (!probeWindow)
+	{
+		UnregisterClassW(probeClass.lpszClassName, dll_handle);
+		return false;
+	}
+
+	DXGI_SWAP_CHAIN_DESC sd{};
+	sd.BufferCount = 2;
+	sd.BufferDesc.Width = 100;
+	sd.BufferDesc.Height = 100;
+	sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	sd.OutputWindow = probeWindow;
+	sd.SampleDesc.Count = 1;
+	sd.Windowed = TRUE;
+	sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+	TrainerLog::Window(sd.OutputWindow, "DX11 discovery window", false);
+
+	IDXGISwapChain* swap_chain = nullptr;
+	ID3D11Device* device = nullptr;
+	const D3D_FEATURE_LEVEL feature_levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
+	const HRESULT result = TRAINER_LOG_STATUS("D3D11CreateDeviceAndSwapChain", D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE,
+		nullptr, 0, feature_levels, 2, D3D11_SDK_VERSION, &sd, &swap_chain, &device,
+		nullptr, nullptr));
+	const bool ready = SUCCEEDED(result) && swap_chain && device;
+	if (ready)
+	{
+		void** p_vtable = *reinterpret_cast<void***>(swap_chain);
+		p_present_target = reinterpret_cast<present>(p_vtable[8]);
+		p_resizebuffers_target = reinterpret_cast<ResizeBuffers>(p_vtable[13]);
+	}
+	if (swap_chain) swap_chain->Release();
+	if (device) device->Release();
+	DestroyWindow(probeWindow);
+	UnregisterClassW(probeClass.lpszClassName, dll_handle);
+	return ready;
+}
+
+void SetupGameHooks()
+{
+    TrainerLog::Write("Installing existing game hooks.");
+    TrainerLog::Flush();
 	// Godmode cheat hook
 	uintptr_t module_address0 = moduleBase + 0x119AE90;
 	JumpBack0 = module_address0 + 15; // Address + length
-	Far_Hook((void*)module_address0, (void*)Godmode, 15);
+	TRAINER_LOG_BOOL("Far_Hook Godmode", Far_Hook((void*)module_address0, (void*)Godmode, 15));
 	
 	// Super Damage / One Hit Kill cheat hook (function Health Top)
 	//uintptr_t module_address1 = moduleBase + 0x119B51F;
@@ -2384,49 +2446,49 @@ bool get_present_pointer()
 	// Super Damage / One Hit Kill cheat hook (Health)
 	uintptr_t module_address1 = moduleBase + 0x119B692;
 	JumpBack1 = module_address1 + 16; // Address + length
-	Far_Hook((void*)module_address1, (void*)OneHitKill, 16);
+	TRAINER_LOG_BOOL("Far_Hook OneHitKill", Far_Hook((void*)module_address1, (void*)OneHitKill, 16));
 	
 	// Super Damage / One Hit Kill cheat hook (Armor)
 	uintptr_t module_address1_1 = moduleBase + 0x119AF5F;
 	JumpBack1_1 = module_address1_1 + 18; // Address + length
-	Far_Hook((void*)module_address1_1, (void*)OHK_Armor, 18);
+	TRAINER_LOG_BOOL("Far_Hook OHK_Armor", Far_Hook((void*)module_address1_1, (void*)OHK_Armor, 18));
 
 	// Infinite Ammo cheat hook
 	uintptr_t module_address2 = moduleBase + 0x13EE914;
 	JumpBack2 = module_address2 + 17; // Address + length
-	Far_Hook((void*)module_address2, (void*)InfiniteAmmo, 17);
+	TRAINER_LOG_BOOL("Far_Hook InfiniteAmmo", Far_Hook((void*)module_address2, (void*)InfiniteAmmo, 17));
 
 	// Wanted Level (top of function) cheat hook
 	uintptr_t module_address3 = moduleBase + 0x11873B0;
 	JumpBack3 = module_address3 + 15; // Address + length
-	Far_Hook((void*)module_address3, (void*)wanted1, 15);
+	TRAINER_LOG_BOOL("Far_Hook wanted1", Far_Hook((void*)module_address3, (void*)wanted1, 15));
 	// Wanted level function call
 	Wanted_Level = (_Wanted_Level)(moduleBase + 0x11875F0);
 	
 	// get Waypoints cheat hook
 	uintptr_t module_address4 = moduleBase + 0x129A45F;
 	JumpBack4 = module_address4 + 14; // Address + length
-	Far_Hook((void*)module_address4, (void*)Waypoints, 14);
+	TRAINER_LOG_BOOL("Far_Hook Waypoints", Far_Hook((void*)module_address4, (void*)Waypoints, 14));
 
 	// Freeze Mission Timer cheat hook
 	uintptr_t module_address5 = moduleBase + 0x1186E43;
 	JumpBack5 = module_address5 + 18; // Address + length
-	Far_Hook((void*)module_address5, (void*)MissionTimer, 18);
+	TRAINER_LOG_BOOL("Far_Hook MissionTimer", Far_Hook((void*)module_address5, (void*)MissionTimer, 18));
 
 	// Free Mouse Cursor hook
 	uintptr_t module_address6 = moduleBase + 0x1DDC300;
 	JumpBack6 = module_address6 + 15; // Address + length
-	Far_Hook((void*)module_address6, (void*)FreeCursor, 15);
+	TRAINER_LOG_BOOL("Far_Hook FreeCursor", Far_Hook((void*)module_address6, (void*)FreeCursor, 15));
 	
 	// Freeze Rotation (top of function) hook
 	uintptr_t module_address7 = moduleBase + 0x115DE40;
 	JumpBack7 = module_address7 + 15; // Address + length
-	Far_Hook((void*)module_address7, (void*)FreezeRotation, 15);
+	TRAINER_LOG_BOOL("Far_Hook FreezeRotation", Far_Hook((void*)module_address7, (void*)FreezeRotation, 15));
 
 	// For calling functions from the Main Thread (find what accessed GameObject)
 	uintptr_t module_address8 = moduleBase + 0x1175A50;
 	JumpBack8 = module_address8 + 14;
-	Far_Hook((void*)module_address8, (void*)MainThread3, 14);
+	TRAINER_LOG_BOOL("Far_Hook MainThread3", Far_Hook((void*)module_address8, (void*)MainThread3, 14));
 
 	// Pickup Coords (Horseshoes, Oysters, rampages etc.)
 	//uintptr_t module_address9 = moduleBase + 0x11757F2;
@@ -2495,43 +2557,6 @@ bool get_present_pointer()
 	Init_CTrailer = (_Init_CTrailer)(moduleBase + 0x13BE040);
 
 	//window = Get_Game_HWND();
-	DXGI_SWAP_CHAIN_DESC sd;
-	ZeroMemory(&sd, sizeof(sd));
-	sd.BufferCount = 2;
-	sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-	sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-	sd.OutputWindow = GetForegroundWindow();
-	sd.SampleDesc.Count = 1;
-	sd.Windowed = TRUE;
-	sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-
-	IDXGISwapChain* swap_chain;
-	ID3D11Device* device;
-
-	const D3D_FEATURE_LEVEL feature_levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0, };
-	if (D3D11CreateDeviceAndSwapChain(
-		NULL,
-		D3D_DRIVER_TYPE_HARDWARE,
-		NULL,
-		0,
-		feature_levels,
-		2,
-		D3D11_SDK_VERSION,
-		&sd,
-		&swap_chain,
-		&device,
-		nullptr,
-		nullptr) == S_OK)
-	{
-		void** p_vtable = *reinterpret_cast<void***>(swap_chain);
-		swap_chain->Release();
-		device->Release();
-		//context->Release();
-		p_present_target = (present)p_vtable[8];
-		p_resizebuffers_target = (ResizeBuffers)p_vtable[13]; //New
-		return true;
-	}
-	return false;
 }
 
 // ImGui event handling | message handling | allows interaction with the window's message loop
@@ -2840,54 +2865,88 @@ ID3D11DeviceContext* p_context = NULL;
 ID3D11RenderTargetView* mainRenderTargetView = NULL;
 static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_interval, UINT flags)
 {
+    TrainerLog::Callback();
+	if (flags & DXGI_PRESENT_TEST)
+		return TRAINER_LOG_STATUS("Original Present", p_present(p_swap_chain, sync_interval, flags));
+
 	if (!init)
 	{
-		if (SUCCEEDED(p_swap_chain->GetDevice(__uuidof(ID3D11Device), (void**)&p_device)))
+		if (SUCCEEDED(TRAINER_LOG_STATUS("p_swap_chain->GetDevice", p_swap_chain->GetDevice(__uuidof(ID3D11Device), (void**)&p_device))))
 		{
 			p_device->GetImmediateContext(&p_context);
-			DXGI_SWAP_CHAIN_DESC sd;
-			p_swap_chain->GetDesc(&sd);
+			DXGI_SWAP_CHAIN_DESC sd{};
+			DWORD windowProcess = 0;
+			const HRESULT descResult = TRAINER_LOG_STATUS("p_swap_chain->GetDesc", p_swap_chain->GetDesc(&sd));
+			if (SUCCEEDED(descResult)) GetWindowThreadProcessId(sd.OutputWindow, &windowProcess);
+			if (FAILED(descResult) || !IsWindow(sd.OutputWindow) || windowProcess != GetCurrentProcessId())
+			{
+				if (p_context) { p_context->Release(); p_context = nullptr; }
+				p_device->Release(); p_device = nullptr;
+				return TRAINER_LOG_STATUS("Original Present", p_present(p_swap_chain, sync_interval, flags));
+			}
 			window = sd.OutputWindow;
-			ID3D11Texture2D* pBackBuffer;
-			p_swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBackBuffer);
-			p_device->CreateRenderTargetView(pBackBuffer, NULL, &mainRenderTargetView);
-			pBackBuffer->Release();
-			oWndProc = (WNDPROC)SetWindowLongPtr(window, GWLP_WNDPROC, (LONG_PTR)WndProc);
+			TrainerLog::Window(window);
+			oWndProc = (WNDPROC)TRAINER_LOG_WIN32("SetWindowLongPtr", SetWindowLongPtr(window, GWLP_WNDPROC, (LONG_PTR)WndProc));
 			ImGui::CreateContext();
 			ImGuiIO& io = ImGui::GetIO();
 			fontManager.LoadFont(io);
 			io.ConfigFlags = ImGuiConfigFlags_NoMouseCursorChange;
-			ImGui_ImplWin32_Init(window);
-			ImGui_ImplDX11_Init(p_device, p_context);
+			TRAINER_LOG_BOOL("ImGui_ImplWin32_Init", ImGui_ImplWin32_Init(window));
+			TRAINER_LOG_BOOL("ImGui_ImplDX11_Init", ImGui_ImplDX11_Init(p_device, p_context));
 			init = true;
+			TrainerLog::Write("ImGui renderer initialization completed; window valid=%s.", IsWindow(window) ? "yes" : "no");
+			TrainerLog::Flush();
 		}
 		else
-			return p_present(p_swap_chain, sync_interval, flags);
+			return TRAINER_LOG_STATUS("Original Present", p_present(p_swap_chain, sync_interval, flags));
 	}
 	
-	if (GetAsyncKeyState(VK_INSERT) & 1)
-	{
-		ShowMenu = !ShowMenu;
+	// Hotkeys //
+	if (GetAsyncKeyState(VK_INSERT) & 0x8000) {
+		if (!insertLast) {
+			ShowMenu = !ShowMenu;
+			TrainerLog::Menu(ShowMenu);
+			insertLast = true;
+		}
+	}
+	else {
+		insertLast = false;
 	}
 		
-	if (!GetAsyncKeyState(VK_MENU) & 1)
+	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD0) & 1)
-		{
-			godmode_Flag = !godmode_Flag;  // Godmode hotkey
-			
-			PlayToggleSound(godmode_Flag);
+		if (GetAsyncKeyState(VK_NUMPAD0) & 0x8000) {
+			if (!num0Last) {
+				godmode_Flag = !godmode_Flag;  // Godmode hotkey
+
+				PlayToggleSound(godmode_Flag);
+				num0Last = true;
+			}
+		}
+		else {
+			num0Last = false;
 		}
 	}
+	else {
+		num0Last = false;
+	}
 
-	if (!GetAsyncKeyState(VK_MENU) & 1)
+	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD1) & 1)
-		{
-			ohk_Flag = !ohk_Flag;  // Super Damage / One Hit Kill hotkey
+		if (GetAsyncKeyState(VK_NUMPAD1) & 0x8000) {
+			if (!num1Last) {
+				ohk_Flag = !ohk_Flag;  // Super Damage / One Hit Kill hotkey
 
-			PlayToggleSound(ohk_Flag);
+				PlayToggleSound(ohk_Flag);
+				num1Last = true;
+			}
 		}
+		else {
+			num1Last = false;
+		}
+	}
+	else {
+		num1Last = false;
 	}
 
 	if (stamina_Flag)
@@ -2900,20 +2959,28 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 	}
 
-	if (!GetAsyncKeyState(VK_MENU) & 1)
+	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD2) & 1)
-		{
-			uintptr_t stamina_ptr = mem::FindAddress(moduleBase + 0x53EB74C, { });
-			if (stamina_ptr)  // check if null ptr
-			{
-				staminaValue = *(float*)((uintptr_t)stamina_ptr);
+		if (GetAsyncKeyState(VK_NUMPAD2) & 0x8000) {
+			if (!num2Last) {
+				uintptr_t stamina_ptr = mem::FindAddress(moduleBase + 0x53EB74C, { });
+				if (stamina_ptr)  // check if null ptr
+				{
+					staminaValue = *(float*)((uintptr_t)stamina_ptr);
+				}
+
+				stamina_Flag = !stamina_Flag;  // Infinite Stamina hotkey
+
+				PlayToggleSound(stamina_Flag);
+				num2Last = true;
 			}
-
-			stamina_Flag = !stamina_Flag;  // Infinite Stamina hotkey
-
-			PlayToggleSound(stamina_Flag);
 		}
+		else {
+			num2Last = false;
+		}
+	}
+	else {
+		num2Last = false;
 	}
 		
 	if (wanted_Flag)  // used to freeze wanted
@@ -2927,72 +2994,120 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 	}
 
-	if (!GetAsyncKeyState(VK_MENU) & 1)
+	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD3) & 1)
-		{
-			uintptr_t wanted_level_ptr = mem::FindAddress(moduleBase + 0x53EB728, { 0x2C });  // Wanted Level stars
-			uintptr_t chaos_meter_ptr = mem::FindAddress(moduleBase + 0x53EB728, { 0x0 });  // Chaos Meter
-			if (wanted_level_ptr && chaos_meter_ptr)
-			{
-				wantedLevel = *(DWORD*)((uintptr_t)wanted_level_ptr);
-				chaosLevel = *(DWORD*)((uintptr_t)chaos_meter_ptr);
+		if (GetAsyncKeyState(VK_NUMPAD3) & 0x8000) {
+			if (!num3Last) {
+				uintptr_t wanted_level_ptr = mem::FindAddress(moduleBase + 0x53EB728, { 0x2C });  // Wanted Level stars
+				uintptr_t chaos_meter_ptr = mem::FindAddress(moduleBase + 0x53EB728, { 0x0 });  // Chaos Meter
+				if (wanted_level_ptr && chaos_meter_ptr)
+				{
+					wantedLevel = *(DWORD*)((uintptr_t)wanted_level_ptr);
+					chaosLevel = *(DWORD*)((uintptr_t)chaos_meter_ptr);
+				}
+
+				wanted_Flag = !wanted_Flag;  // Freeze Wanted Level hotkey
+
+				PlayToggleSound(wanted_Flag);
+				num3Last = true;
 			}
-
-			wanted_Flag = !wanted_Flag;  // Freeze Wanted Level hotkey
-
-			PlayToggleSound(wanted_Flag);
+		}
+		else {
+			num3Last = false;
 		}
 	}
-
-	if (!GetAsyncKeyState(VK_MENU) & 1)
-	{
-		if (GetAsyncKeyState(VK_NUMPAD4) & 1)
-		{
-			timer1_Flag = !timer1_Flag;  // Freeze Mission Timer hotkey
-
-			PlayToggleSound(timer1_Flag);
-		}
+	else {
+		num3Last = false;
 	}
 
-	if (!GetAsyncKeyState(VK_MENU) & 1)
+	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD5) & 1)
-		{
-			ammo_Flag = !ammo_Flag;  // Infinite Ammo hotkey
+		if (GetAsyncKeyState(VK_NUMPAD4) & 0x8000) {
+			if (!num4Last) {
+				timer1_Flag = !timer1_Flag;  // Freeze Mission Timer hotkey
 
-			PlayToggleSound(ammo_Flag);
+				PlayToggleSound(timer1_Flag);
+				num4Last = true;
+			}
+		}
+		else {
+			num4Last = false;
 		}
 	}
-
-	if (!GetAsyncKeyState(VK_MENU) & 1)
-	{
-		if (GetAsyncKeyState(VK_NUMPAD6) & 1)
-		{
-			pFly_Flag = !pFly_Flag;  // Player Fly/No Clip hotkey
-
-			PlayToggleSound(pFly_Flag);
-		}
+	else {
+		num4Last = false;
 	}
 
-	if (!GetAsyncKeyState(VK_MENU) & 1)
+	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD7) & 1)
-		{
-			vFly_Flag = !vFly_Flag;  // Vehicle Fly/No Clip hotkey
+		if (GetAsyncKeyState(VK_NUMPAD5) & 0x8000) {
+			if (!num5Last) {
+				ammo_Flag = !ammo_Flag;  // Infinite Ammo hotkey
 
-			PlayToggleSound(vFly_Flag);
+				PlayToggleSound(ammo_Flag);
+				num5Last = true;
+			}
+		}
+		else {
+			num5Last = false;
 		}
 	}
+	else {
+		num5Last = false;
+	}
 
-	if (!GetAsyncKeyState(VK_MENU) & 1)
+	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD8) & 1)
-		{
-			Repair_Vehicle();  // Repair Vehicle hotkey
+		if (GetAsyncKeyState(VK_NUMPAD6) & 0x8000) {
+			if (!num6Last) {
+				pFly_Flag = !pFly_Flag;  // Player Fly/No Clip hotkey
 
-			PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+				PlayToggleSound(pFly_Flag);
+				num6Last = true;
+			}
 		}
+		else {
+			num6Last = false;
+		}
+	}
+	else {
+		num6Last = false;
+	}
+
+	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
+	{
+		if (GetAsyncKeyState(VK_NUMPAD7) & 0x8000) {
+			if (!num7Last) {
+				vFly_Flag = !vFly_Flag;  // Vehicle Fly/No Clip hotkey
+
+				PlayToggleSound(vFly_Flag);
+				num7Last = true;
+			}
+		}
+		else {
+			num7Last = false;
+		}
+	}
+	else {
+		num7Last = false;
+	}
+
+	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
+	{
+		if (GetAsyncKeyState(VK_NUMPAD8) & 0x8000) {
+			if (!num8Last) {
+				Repair_Vehicle();  // Repair Vehicle hotkey
+
+				PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+				num8Last = true;
+			}
+		}
+		else {
+			num8Last = false;
+		}
+	}
+	else {
+		num8Last = false;
 	}
 
 	if (vehicleHP_Flag)
@@ -3032,36 +3147,58 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 	}
 
-	if (!GetAsyncKeyState(VK_MENU) & 1)
+	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
 	{
-		if (GetAsyncKeyState(VK_NUMPAD9) & 1)
-		{
-			uintptr_t vehicleHP_ptr = mem::FindAddress(moduleBase + 0x53CFB88, { 0x79C });
-			if (vehicleHP_ptr)
-			{
-				vehicleHP = *(float*)((uintptr_t)vehicleHP_ptr);
+		if (GetAsyncKeyState(VK_NUMPAD9) & 0x8000) {
+			if (!num9Last) {
+				uintptr_t vehicleHP_ptr = mem::FindAddress(moduleBase + 0x53CFB88, { 0x79C });
+				if (vehicleHP_ptr)
+				{
+					vehicleHP = *(float*)((uintptr_t)vehicleHP_ptr);
+				}
+
+				vehicleHP_Flag = !vehicleHP_Flag;  // Infinite Vehicle Health hotkey
+
+				PlayToggleSound(vehicleHP_Flag);
+				num9Last = true;
 			}
-
-			vehicleHP_Flag = !vehicleHP_Flag;  // Infinite Vehicle Health hotkey
-
-			PlayToggleSound(vehicleHP_Flag);
 		}
+		else {
+			num9Last = false;
+		}
+	}
+	else {
+		num9Last = false;
 	}
 	
 	if (time_Flag)
 	{
-		if (GetAsyncKeyState(VK_F6) & 1)
-		{
-			increase_Time_Of_Day();  // Increase Time hotkey
+		if (GetAsyncKeyState(VK_F6) & 0x8000) {
+			if (!f6Last) {
+				increase_Time_Of_Day();  // Increase Time hotkey
 
-			PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+				PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+				f6Last = true;
+			}
 		}
-		if (GetAsyncKeyState(VK_F7) & 1)
-		{
-			decrease_Time_Of_Day();  // Increase Time hotkey
+		else {
+			f6Last = false;
+		}
+		if (GetAsyncKeyState(VK_F7) & 0x8000) {
+			if (!f7Last) {
+				decrease_Time_Of_Day();  // Increase Time hotkey
 
-			PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+				PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+				f7Last = true;
+			}
 		}
+		else {
+			f7Last = false;
+		}
+	}
+	else {
+		f6Last = false;
+		f7Last = false;
 	}
 
 	if (pFly_Flag)
@@ -3077,6 +3214,45 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 	fontManager.UpdateFont(ImGui::GetIO());
 	ImGui_ImplDX11_NewFrame();
 	ImGui_ImplWin32_NewFrame();
+	// Refresh the actual presented buffer, including Proton/fullscreen changes.
+	ID3D11Texture2D* currentBackBuffer = nullptr;
+	HRESULT renderTargetResult = TRAINER_LOG_STATUS("p_swap_chain->GetBuffer", p_swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+		reinterpret_cast<void**>(&currentBackBuffer)));
+	if (FAILED(renderTargetResult) || !currentBackBuffer)
+		return TRAINER_LOG_STATUS("Original Present", p_present(p_swap_chain, sync_interval, flags));
+
+	D3D11_TEXTURE2D_DESC backBufferDesc{};
+	currentBackBuffer->GetDesc(&backBufferDesc);
+	renderTargetResult = TRAINER_LOG_STATUS("p_device->CreateRenderTargetView", p_device->CreateRenderTargetView(currentBackBuffer, nullptr, &mainRenderTargetView));
+	currentBackBuffer->Release();
+	if (FAILED(renderTargetResult) || !mainRenderTargetView)
+		return TRAINER_LOG_STATUS("Original Present", p_present(p_swap_chain, sync_interval, flags));
+
+	// Keep layout and mouse coordinates in the same space as this backbuffer.
+	ImGuiIO& renderIO = ImGui::GetIO();
+	const ImVec2 windowDisplaySize = renderIO.DisplaySize;
+	renderIO.DisplaySize = ImVec2(static_cast<float>(backBufferDesc.Width), static_cast<float>(backBufferDesc.Height));
+	renderIO.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+	if (windowDisplaySize.x > 0.0f && windowDisplaySize.y > 0.0f)
+	{
+		const float scaleX = renderIO.DisplaySize.x / windowDisplaySize.x;
+		const float scaleY = renderIO.DisplaySize.y / windowDisplaySize.y;
+		// Convert each raw Win32 event once, even when ImGui defers its processing.
+		static unsigned int lastScaledMouseEvent = 0;
+		for (ImGuiInputEvent& event : ImGui::GetCurrentContext()->InputEventsQueue)
+		{
+			if (event.Type == ImGuiInputEventType_MousePos && event.EventId > lastScaledMouseEvent)
+			{
+				if (event.MousePos.PosX > -FLT_MAX && event.MousePos.PosY > -FLT_MAX)
+				{
+					event.MousePos.PosX *= scaleX;
+					event.MousePos.PosY *= scaleY;
+				}
+				lastScaledMouseEvent = event.EventId;
+			}
+		}
+	}
+
 	ImGui::NewFrame();
 
 	ImGui::GetIO().MouseDrawCursor = ShowMenu;
@@ -3689,10 +3865,25 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 	ImGui::EndFrame();
 	ImGui::Render();
 
-	p_context->OMSetRenderTargets(1, &mainRenderTargetView, NULL);
+	ID3D11RenderTargetView* previousRenderTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+	ID3D11DepthStencilView* previousDepthStencil = nullptr;
+	p_context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,
+		previousRenderTargets, &previousDepthStencil);
+	p_context->OMSetRenderTargets(1, &mainRenderTargetView, nullptr);
 	ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+	TrainerLog::Submitted(ShowMenu,
+		static_cast<int>(ImGui::GetDrawData()->DisplaySize.x), static_cast<int>(ImGui::GetDrawData()->DisplaySize.y),
+		ImGui::GetDrawData()->TotalVtxCount, ImGui::GetDrawData()->TotalIdxCount);
+	p_context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT,
+		previousRenderTargets, previousDepthStencil);
+	for (ID3D11RenderTargetView* target : previousRenderTargets)
+		if (target) target->Release();
+	if (previousDepthStencil) previousDepthStencil->Release();
+	// Never retain a startup buffer across Present or ResizeBuffers.
+	mainRenderTargetView->Release();
+	mainRenderTargetView = nullptr;
 
-	const auto result = p_present(p_swap_chain, sync_interval, flags);
+	const auto result = TRAINER_LOG_STATUS("Original Present", p_present(p_swap_chain, sync_interval, flags));
 	if (Detach_ImGui)
 		Shutdown();
 	return result;
@@ -3701,42 +3892,28 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 HRESULT WINAPI detour_resizebuffers(IDXGISwapChain* swapchain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags)
 {
-	if (mainRenderTargetView)
-	{
-		mainRenderTargetView->Release();
-		mainRenderTargetView = nullptr;
-	}
-
-	const auto result = p_resizebuffers(swapchain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
-
-	swapchain->GetDevice(__uuidof(ID3D11Device), (void**)&p_device);
-
-	if (mainRenderTargetView == nullptr && p_device)
-	{
-		ID3D11Texture2D* pBackBuffer;
-		swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBackBuffer);
-		p_device->CreateRenderTargetView(pBackBuffer, NULL, &mainRenderTargetView);
-		pBackBuffer->Release();
-	}
-
-	return result;
+	// Render targets are released after each frame; do not cache a resized buffer.
+	return TRAINER_LOG_STATUS("p_resizebuffers", p_resizebuffers(swapchain, BufferCount, Width, Height, NewFormat, SwapChainFlags));
 }
 
 DWORD __stdcall EjectThread(LPVOID lpParameter)
 {
 	Sleep(750);
-	FreeLibraryAndExitThread(dll_handle, 0);
+	TrainerLog::Close();
+    FreeLibraryAndExitThread(dll_handle, 0);
 	return 0;
 }
 
 void Shutdown()
 {
+    TrainerLog::Write("Shutdown requested; restoring trainer hooks and rendering state.");
+    TrainerLog::Flush();
 	fontManager.SaveConfiguration();
 	// Cleanup
-	if (MH_DisableHook(MH_ALL_HOOKS) != MH_OK) {
+	if (TRAINER_LOG_STATUS("MH_DisableHook", MH_DisableHook(MH_ALL_HOOKS)) != MH_OK) {
 		return;
 	}
-	if (MH_Uninitialize() != MH_OK) 
+	if (TRAINER_LOG_STATUS("MH_Uninitialize", MH_Uninitialize()) != MH_OK)
 	{
 		return;
 	}
@@ -3807,13 +3984,14 @@ void Shutdown()
 	p_device->Release();
 	p_device = nullptr; }
 
-	SetWindowLongPtr(window, GWLP_WNDPROC, (LONG_PTR)(oWndProc));
+	TRAINER_LOG_WIN32("SetWindowLongPtr", SetWindowLongPtr(window, GWLP_WNDPROC, (LONG_PTR)(oWndProc)));
 	CreateThread(0, 0, EjectThread, 0, 0, 0);
 }
 
 //"main" loop
 int WINAPI mainthread()
 {
+    TrainerLog::WorkerSession logSession(dll_handle, "DX11");
 	/*while (*(HANDLE*)(moduleBase + 0x548AA50) == NULL)
 	{
 		Sleep(1250);
@@ -3821,36 +3999,48 @@ int WINAPI mainthread()
 
 	Sleep(3000);
 		
-	if (!get_present_pointer())
+	bool presentReady = false;
+	for (int attempt = 0; attempt < 5 && !presentReady; ++attempt)
 	{
-		return 1;
+		presentReady = TRAINER_LOG_BOOL("get_present_pointer", get_present_pointer());
+		if (!presentReady) Sleep(1000);
 	}
+	if (!presentReady)
+		return 1;
 
-	MH_STATUS status = MH_Initialize();
+	MH_STATUS status = TRAINER_LOG_STATUS("MH_Initialize", MH_Initialize());
 	if (status != MH_OK)
 	{
 		return 1;
 	}
 
-	if (MH_CreateHook(reinterpret_cast<void**>(p_present_target), &detour_present, reinterpret_cast<void**>(&p_present)) != MH_OK) {
+	if (TRAINER_LOG_STATUS("MH_CreateHook detour_present", MH_CreateHook(reinterpret_cast<void**>(p_present_target), &detour_present, reinterpret_cast<void**>(&p_present))) != MH_OK) {
 		return 1;
 	}
 
-	if (MH_CreateHook(reinterpret_cast<void**>(p_resizebuffers_target), &detour_resizebuffers, reinterpret_cast<void**>(&p_resizebuffers)) != MH_OK) {  // new
+	if (TRAINER_LOG_STATUS("MH_CreateHook detour_resizebuffers", MH_CreateHook(reinterpret_cast<void**>(p_resizebuffers_target), &detour_resizebuffers, reinterpret_cast<void**>(&p_resizebuffers))) != MH_OK) {  // new
 		return 1;
 	}
 
-	if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
+	SetupGameHooks();
+    TrainerLog::Write("Existing game hook setup completed.");
+    TrainerLog::Flush();
+
+	if (TRAINER_LOG_STATUS("MH_EnableHook", MH_EnableHook(MH_ALL_HOOKS)) != MH_OK) {
 		return 1;
 	}
 
-	while (true)
+	TrainerLog::Ready();
+
+    while (true)
 	{
+        TrainerLog::Heartbeat();
 		if (GetAsyncKeyState(VK_MENU) & 0x8000 && GetAsyncKeyState(VK_END) & 0x8000)
 		{
 			Detach_ImGui = true;
 			break;
 		}
+		Sleep(10);
 	}
 }
 
