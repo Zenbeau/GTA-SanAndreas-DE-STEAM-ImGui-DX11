@@ -16,6 +16,8 @@
 #pragma comment(lib, "d3d11.lib")
 
 #include <iostream>
+#include <cmath>
+#include <atomic>
 #include <vector>
 #include <Windows.h>
 #include "globals.h"
@@ -28,7 +30,7 @@
 HINSTANCE dll_handle;
 
 bool ShowMenu = false; // used to toggle menu
-bool Detach_ImGui = false;
+std::atomic<bool> Detach_ImGui{ false };
 
 // boolean checks to avoid 0x8000 hotkeys from spamming
 bool insertLast = false;
@@ -75,15 +77,16 @@ static float vehicleHP{ 1000 };
 // Repair Vehicle
 bool vehicle_Repair_Flag{};
 
-// Player Fly/No Clip
+// Independent horizontal speed and vertical flight controls.
+bool pSpeed_Flag = false;
 bool pFly_Flag = false;
-float playerSpeed{ 0.3f };
-// Vehicle Fly/No Clip
+float playerSpeed{ 0.55f };
+bool vSpeed_Flag = false;
 bool vFly_Flag = false;
-float vehicleSpeed{ 0.3f };
+float vehicleSpeed{ 0.60f };
 
-// Freeze Rotation (top of function) hook
-bool rotation_Flag{};
+// Vehicle fly rotation hook
+bool controllerVehicleFlyActive{};
 uintptr_t JumpBack7{};
 uintptr_t conditionaljumpC{ moduleBase + 0x115DE61 };
 
@@ -192,159 +195,476 @@ namespace mem
 	}
 }
 
+extern HWND window;
+
+struct FlyControllerInput
+{
+	float stickX = 0.0f;
+	float stickY = 0.0f;
+	bool move = false;
+	bool connected = false;
+	bool ascend = false;
+	bool descend = false;
+};
+
+static FlyControllerInput GetFlyControllerInput()
+{
+	FlyControllerInput input;
+	if (ShowMenu || GetForegroundWindow() != window)
+		return input;
+
+	XINPUT_STATE state{};
+	if (!TrainerInputCapture::ReadControllerState(state))
+		return input;
+
+	const XINPUT_GAMEPAD& pad = state.Gamepad;
+	input.connected = true;
+	input.move = (pad.wButtons & XINPUT_GAMEPAD_A) != 0;
+	input.ascend = (pad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0;
+	input.descend = (pad.wButtons & XINPUT_GAMEPAD_DPAD_DOWN) != 0;
+
+	const float x = static_cast<float>(pad.sThumbLX);
+	const float y = static_cast<float>(pad.sThumbLY);
+	const float magnitude = std::sqrt(x * x + y * y);
+	if (magnitude > XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE)
+	{
+		const float amount = (magnitude - XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE) /
+			(32767.0f - XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+		const float scale = (amount < 1.0f ? amount : 1.0f) / magnitude;
+		input.stickX = x * scale;
+		input.stickY = y * scale;
+	}
+	return input;
+}
+
+// Flight commands are applied on the game thread. Positions are moved only by
+// the native physics/collision solver, never by Fly writing matrix coordinates.
+struct FlightGravityState
+{
+	uintptr_t entity = 0; // Registered engine reference: cleared on destruction.
+	bool originallyEnabled = false;
+};
+
+static FlightGravityState playerFlightGravity, vehicleFlightGravity;
+static std::atomic<bool> flightCleanupComplete{ false };
+
+static uintptr_t GetOccupiedPlayerVehicle()
+{
+	const uintptr_t player = Get_Player_Object();
+	// Verified in Player_UpdateCurrentVehicle (+1186CB0). The vehicle pointer
+	// alone remains populated after exiting; bInVehicle must also be checked.
+	return player && (*(DWORD*)(player + 0x634) & 0x100) ?
+		*(uintptr_t*)(player + 0x7C8) : 0;
+}
+
+static void ReleaseFlightGravity(FlightGravityState& state)
+{
+	if (state.entity)
+	{
+		DWORD& flags = *(DWORD*)(state.entity + 0x78);
+		flags = (flags & ~2u) | (state.originallyEnabled ? 2u : 0u);
+		*(float*)(state.entity + 0x84) = 0.0f;
+		using CleanReference = void(__fastcall*)(uintptr_t, uintptr_t*);
+		reinterpret_cast<CleanReference>(moduleBase + 0x1174420)(state.entity, &state.entity);
+	}
+	state = {};
+}
+
+static bool HoldFlightGravity(FlightGravityState& state, uintptr_t entity)
+{
+	if (state.entity != entity)
+	{
+		ReleaseFlightGravity(state);
+		state.entity = entity;
+		state.originallyEnabled = (*(DWORD*)(entity + 0x78) & 2) != 0;
+		using RegisterReference = void(__fastcall*)(uintptr_t, uintptr_t*, bool);
+		reinterpret_cast<RegisterReference>(moduleBase + 0x11740B0)(entity, &state.entity, false);
+		// RegisterReference can fail if the game's reference pool is full.
+		// In that case leave gravity intact and retain no unregistered pointer.
+		bool registered = false;
+		uintptr_t node = *(uintptr_t*)(entity + 0x40);
+		for (int count = 0; node && count < 1024; ++count)
+		{
+			if (*(uintptr_t*)(node + 8) == reinterpret_cast<uintptr_t>(&state.entity))
+			{
+				registered = true;
+				break;
+			}
+			node = *(uintptr_t*)node;
+		}
+		if (!registered)
+		{
+			state = {};
+			return false;
+		}
+	}
+	// Only bApplyGravity changes. Collision, collision forces and world
+	// registration remain enabled. Verified in CPhysical_ProcessControl.
+	*(DWORD*)(entity + 0x78) &= ~2u;
+	return true;
+}
+
+static float GetFlightSpeed(float speed)
+{
+	if (GetAsyncKeyState('T') & 0x8000) speed *= 2.0f;
+	else if (GetAsyncKeyState('G') & 0x8000) speed *= 0.5f;
+	return speed;
+}
+
+static void GetFlightCameraHeading(float& x, float& y)
+{
+	x = *(float*)(moduleBase + 0x50695B0);
+	y = *(float*)(moduleBase + 0x50695B4);
+	const float length = std::sqrt(x * x + y * y);
+	if (std::isfinite(length) && length > 0.0001f)
+	{
+		x /= length;
+		y /= length;
+	}
+	else
+	{
+		x = 0.0f;
+		y = 1.0f;
+	}
+}
+
+static void SetFlightHorizontalVelocity(uintptr_t entity, float speed, float x, float y)
+{
+	const float length = std::sqrt(x * x + y * y);
+	if (!std::isfinite(length)) return;
+	// Combining keyboard and controller must not bypass the velocity bound.
+	const float scale = length > 1.0f ? speed / length : speed;
+	*(float*)(entity + 0x7C) = x * scale;
+	*(float*)(entity + 0x80) = y * scale;
+}
+
+static void SetLevelVehicleHeading(uintptr_t matrix, float forwardX, float forwardY);
+static uintptr_t playerFlightMovementEntity = 0;
+static bool playerFlightMovementApplied = false;
+
+static bool PlayerHasGroundContact(uintptr_t player, uintptr_t matrix)
+{
+	if ((*(DWORD*)(player + 0x634) & 1) != 0) return true;
+	// The ped collision model has a min Z of -1.0 in the current game.
+	// Read the model instead of assuming that height for every player skin.
+	using GetColModel = uintptr_t(__fastcall*)(uintptr_t);
+	const uintptr_t colModel = ((GetColModel)(moduleBase + 0x1132900))(player);
+	if (!colModel) return false;
+	const float minZ = *(float*)(colModel + 0x08);
+	if (!std::isfinite(minZ) || minZ > 0.0f || minZ < -10.0f) return false;
+	float origin[3] = { *(float*)(matrix + 0x30), *(float*)(matrix + 0x34),
+		*(float*)(matrix + 0x38) };
+	alignas(16) float contact[20] = {};
+	uintptr_t hitEntity = 0;
+	using VerticalLine = bool(__fastcall*)(const float*, float, void*, uintptr_t*,
+		bool, bool, bool, bool, bool, bool, void*);
+	uintptr_t& ignoredEntity = *(uintptr_t*)(moduleBase + 0x523A8D8);
+	const uintptr_t previousIgnored = ignoredEntity;
+	ignoredEntity = player;
+	const bool hit = ((VerticalLine)(moduleBase + 0x118CFF0))(origin,
+		origin[2] + minZ - 0.10f, contact, &hitEntity,
+		true, true, false, true, true, false, nullptr);
+	ignoredEntity = previousIgnored;
+	return hit && std::isfinite(contact[2]) && std::isfinite(contact[6]) &&
+		contact[6] >= 0.5f && origin[2] + minZ - contact[2] <= 0.10f &&
+		*(float*)(player + 0x84) <= 0.0f;
+}
+
 void PlayerFly_Function()
 {
-	float currentSpeed = playerSpeed;   // for coords
-	//float speed2{ 0.02f };  // for z vel
-	uintptr_t playerX = mem::FindAddress(moduleBase + 0x53EB720, { 0x18, 0x30 });
-	uintptr_t playerY = mem::FindAddress(moduleBase + 0x53EB720, { 0x18, 0x34 });
-	uintptr_t playerZ = mem::FindAddress(moduleBase + 0x53EB720, { 0x18, 0x38 });
-	uintptr_t velocityZ = mem::FindAddress(moduleBase + 0x53EB720, { 0x84 });
-	uintptr_t Yaw_VectorX = mem::FindAddress(moduleBase + 0x50695B0, { });
-	uintptr_t Yaw_VectorY = mem::FindAddress(moduleBase + 0x50695B4, { });
-	uintptr_t AddrPlayerState = mem::FindAddress(moduleBase + 0x53EB720, { 0x600 });
-		
-	if (GetAsyncKeyState('T') & 0x8000)  // Speed up
+	const uintptr_t player = Get_Player_Object();
+	const uintptr_t matrix = player ? *(uintptr_t*)(player + 0x18) : 0;
+	if (!matrix || GetOccupiedPlayerVehicle())
 	{
-		currentSpeed = playerSpeed * 2.0f;
-		//speed2 = 0.25f;
+		ReleaseFlightGravity(playerFlightGravity);
+		playerFlightMovementEntity = 0;
+		playerFlightMovementApplied = false;
+		return;
 	}
-	else if (GetAsyncKeyState('G') & 0x8000)  // Slow down
+	if (playerFlightMovementEntity != player)
 	{
-		currentSpeed = playerSpeed / 2.0f;
+		playerFlightMovementEntity = player;
+		playerFlightMovementApplied = false;
 	}
-
-	if (GetAsyncKeyState(VK_LSHIFT) & 0x8000)  // Forwards
+	const FlyControllerInput controller = GetFlyControllerInput();
+	const float speed = GetFlightSpeed(playerSpeed);
+	float forwardX, forwardY;
+	GetFlightCameraHeading(forwardX, forwardY);
+	const bool keyboardForward = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0;
+	const float x = controller.move ? controller.stickX : 0.0f;
+	const float y = (keyboardForward ? 1.0f : 0.0f) + (controller.move ? controller.stickY : 0.0f);
+	const float directionX = forwardX * y + forwardY * x;
+	const float directionY = forwardY * y - forwardX * x;
+	const bool moving = pSpeed_Flag && (directionX != 0.0f || directionY != 0.0f);
+	const bool up = pFly_Flag && ((GetAsyncKeyState(VK_SPACE) & 0x8000) || controller.ascend);
+	const bool down = pFly_Flag && ((GetAsyncKeyState(VK_CAPITAL) & 0x8000) || controller.descend);
+	const bool grounded = PlayerHasGroundContact(player, matrix);
+	if (!pFly_Flag)
+		ReleaseFlightGravity(playerFlightGravity);
+	else if (grounded && !up)
 	{
-		if (playerX && playerY && Yaw_VectorX && Yaw_VectorY)
-		{
-			//DWORD playerState = 1;
-			//*(DWORD*)AddrPlayerState = playerState;  // freeze playerState to this animation to stop momentum when jumping
-
-			float vectorx = *(float*)(uintptr_t)Yaw_VectorX;
-			float vectory = *(float*)(uintptr_t)Yaw_VectorY;
-
-			float posx = *(float*)(uintptr_t)(playerX);
-			float posy = *(float*)(uintptr_t)(playerY);
-
-			*(float*)((uintptr_t)playerX) = posx + currentSpeed * vectorx;
-			*(float*)((uintptr_t)playerY) = posy + currentSpeed * vectory;
-		}
+		// Retain native standing and gravity for horizontal movement on the floor.
+		// Only ascent leaves standing; releasing movement on ground stops sliding.
+		ReleaseFlightGravity(playerFlightGravity);
+		*(float*)(player + 0x84) = (*(DWORD*)(player + 0x634) & 1) ? 0.0f : -0.02f;
 	}
-	//else  // freeze momentum when not moving
-	//{
-	//	if (playerObj)
-	//	{
-	//		float velx = *(float*)((uintptr_t)playerObj + 0xFC);
-	//		float vely = *(float*)((uintptr_t)playerObj + 0x100);
-
-	//		*(float*)((uintptr_t)playerObj + 0xFC) = velx * 0;
-	//		*(float*)((uintptr_t)playerObj + 0x100) = vely * 0;
-	//	}
-	//}
-	
-	if (velocityZ)
+	else
 	{
-		float velz = *(float*)((uintptr_t)velocityZ);
-		if (velz < 0)
-		{
-			*(float*)((uintptr_t)velocityZ) = velz * 0;  // makes player float
-		}
+		if (!HoldFlightGravity(playerFlightGravity, player)) return;
+		if (up) *(DWORD*)(player + 0x634) &= ~1u;
+		const float flySpeed = GetFlightSpeed(playerSpeed);
+		*(float*)(player + 0x84) = up ? flySpeed : (down ? -flySpeed : 0.0f);
 	}
-
-	if (GetAsyncKeyState('Q') & 0x8000)  // Upwards
+	if (moving)
 	{
-		if (playerZ)
-		{
-			//if (*(DWORD*)AddrPlayerState != 4 && *(DWORD*)AddrPlayerState != 0) 
-			//{
-			//	DWORD playerState = 1;
-			//	*(DWORD*)AddrPlayerState = playerState; // Freeze playerState to this animation to stop momentum when jumping
-			//}
-
-			float posz = *(float*)((uintptr_t)playerZ);
-			*(float*)((uintptr_t)playerZ) = posz + currentSpeed;
-		}
+		SetFlightHorizontalVelocity(player, speed, directionX, directionY);
+		// CPed_UpdatePosition (+121CEB0) constructs forward=(-sin(h),cos(h)).
+		// Keep current/target headings and the collision/render matrix in agreement.
+		const float heading = std::atan2(-directionX, directionY);
+		*(float*)(player + 0x784) = heading;
+		*(float*)(player + 0x788) = heading;
+		SetLevelVehicleHeading(matrix, directionX, directionY);
 	}
-	
-	if (GetAsyncKeyState(VK_CAPITAL) & 0x8000)  // Downwards
+	else if ((!grounded && pSpeed_Flag) || playerFlightMovementApplied)
 	{
-		if (velocityZ)
-		{
-			//if (*(DWORD*)AddrPlayerState != 4 && *(DWORD*)AddrPlayerState != 0)
-			//{
-			//	DWORD playerState = 1;
-			//	*(DWORD*)AddrPlayerState = playerState; // Freeze playerState to this animation to stop momentum when jumping
-			//}
-
-			float velz = *(float*)((uintptr_t)velocityZ);
-			*(float*)((uintptr_t)velocityZ) = velz - currentSpeed;
-		}
+		// Releasing Speed movement stops momentum without another A press.
+		SetFlightHorizontalVelocity(player, 0.0f, 0.0f, 0.0f);
 	}
+	playerFlightMovementApplied = moving;
+}
+
+using PlayerProcessControl = void(__fastcall*)(uintptr_t);
+static PlayerProcessControl originalPlayerProcessControl = nullptr;
+
+static void __fastcall FlightPlayerProcessControl(uintptr_t entity)
+{
+	originalPlayerProcessControl(entity);
+	// Native control updates standing/tasks first. Set flight velocity afterwards,
+	// before world collision, including when a stationary ped skips collision.
+	if (!Detach_ImGui.load() && (pFly_Flag || pSpeed_Flag || playerFlightMovementApplied) &&
+		entity == Get_Player_Object())
+		PlayerFly_Function();
+}
+
+struct ControllerVehicleFlightState
+{
+	uintptr_t vehicle = 0;
+	bool hovering = false;
+	bool landed = false;
+	bool descending = false;
+	float lastZ = 0.0f;
+	ULONGLONG descentBlockedSince = 0;
+};
+
+static ControllerVehicleFlightState controllerVehicleFlight;
+
+static void ResetControllerVehicleFlight()
+{
+	controllerVehicleFlyActive = false;
+	ReleaseFlightGravity(vehicleFlightGravity);
+	controllerVehicleFlight = {};
+}
+
+static void SetLevelVehicleHeading(uintptr_t matrix, float forwardX, float forwardY)
+{
+	const float length = std::sqrt(forwardX * forwardX + forwardY * forwardY);
+	if (!std::isfinite(length))
+		return;
+	if (length < 0.0001f)
+	{
+		// A car pointing vertically has no usable horizontal forward vector.
+		forwardX = 0.0f;
+		forwardY = 1.0f;
+	}
+	else
+	{
+		forwardX /= length;
+		forwardY /= length;
+	}
+	// Verified in CPhysical_ApplyTurnSpeed (SanAndreas.exe+115DE40):
+	// matrix +0 = right, +10 = forward, +20 = up; preserve row padding/flags.
+	*(float*)(matrix + 0x00) = forwardY;
+	*(float*)(matrix + 0x04) = -forwardX;
+	*(float*)(matrix + 0x08) = 0.0f;
+	*(float*)(matrix + 0x10) = forwardX;
+	*(float*)(matrix + 0x14) = forwardY;
+	*(float*)(matrix + 0x18) = 0.0f;
+	*(float*)(matrix + 0x20) = 0.0f;
+	*(float*)(matrix + 0x24) = 0.0f;
+	*(float*)(matrix + 0x28) = 1.0f;
+}
+
+static bool VehicleHasWheelContact(uintptr_t vehicle)
+{
+	// CAutomobile vtable and previous suspension compression verified in
+	// CAutomobile constructor / ProcessControl, then sampled through CE.
+	// Restrict these subclass fields to the verified automobile layout.
+	if (*(uintptr_t*)vehicle != moduleBase + 0x4322B78) return false;
+	int supportedWheels = 0;
+	for (int i = 0; i < 4; ++i)
+	{
+		const float compression = *(float*)(vehicle + 0xB4C + i * sizeof(float));
+		if (std::isfinite(compression) && compression >= -0.25f && compression < 0.999f)
+			++supportedWheels;
+	}
+	return supportedWheels >= 2;
+}
+
+static float GetVehicleDescentSpeed(uintptr_t vehicle, uintptr_t matrix, float speed)
+{
+	// Native CEntity_GetColModel; bounding-box min Z verified against collision code.
+	using GetColModel = uintptr_t(__fastcall*)(uintptr_t);
+	const uintptr_t colModel = ((GetColModel)(moduleBase + 0x1132900))(vehicle);
+	if (!colModel) return speed;
+	const float minZ = *(float*)(colModel + 0x08);
+	if (!std::isfinite(minZ) || minZ > 0.0f || minZ < -10.0f) return speed;
+	const float timeStep = *(float*)(moduleBase + 0x523A2D8);
+	if (!std::isfinite(timeStep) || timeStep <= 0.0f) return speed;
+	// Brake only within the final few units; allow for wheels below the body.
+	const float approach = 1.0f + speed * timeStep * 2.0f;
+	float origin[3] = { *(float*)(matrix + 0x30), *(float*)(matrix + 0x34),
+		*(float*)(matrix + 0x38) };
+	alignas(16) float contact[20] = {};
+	uintptr_t hitEntity = 0;
+	using VerticalLine = bool(__fastcall*)(const float*, float, void*, uintptr_t*,
+		bool, bool, bool, bool, bool, bool, void*);
+	// Ignore our own car, restoring the native query state immediately afterwards.
+	uintptr_t& ignoredEntity = *(uintptr_t*)(moduleBase + 0x523A8D8);
+	const uintptr_t previousIgnored = ignoredEntity;
+	ignoredEntity = vehicle;
+	const bool hit = ((VerticalLine)(moduleBase + 0x118CFF0))(origin,
+		origin[2] + minZ - 0.35f - approach, contact, &hitEntity,
+		true, true, false, true, true, false, nullptr);
+	ignoredEntity = previousIgnored;
+	// Upward-facing surfaces only: a wall must not trigger landing braking.
+	if (!hit || !std::isfinite(contact[2]) || contact[6] < 0.5f) return speed;
+	const float clearance = origin[2] + minZ - 0.35f - contact[2];
+	if (clearance >= approach) return speed;
+	const float touchdownSpeed = speed < 0.06f ? speed : 0.06f;
+	const float ratio = clearance > 0.0f ? clearance / approach : 0.0f;
+	return touchdownSpeed + (speed - touchdownSpeed) * ratio;
+}
+
+static uintptr_t vehicleSpeedMovementEntity = 0;
+static bool vehicleSpeedMovementApplied = false;
+
+static void VehicleSpeed_Function()
+{
+	const uintptr_t vehicle = GetOccupiedPlayerVehicle();
+	const uintptr_t matrix = vehicle ? *(uintptr_t*)(vehicle + 0x18) : 0;
+	if (!matrix)
+	{
+		vehicleSpeedMovementEntity = 0;
+		vehicleSpeedMovementApplied = false;
+		return;
+	}
+	if (vehicleSpeedMovementEntity != vehicle)
+	{
+		vehicleSpeedMovementEntity = vehicle;
+		vehicleSpeedMovementApplied = false;
+	}
+	const FlyControllerInput controller = GetFlyControllerInput();
+	const bool keyboardForward = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0;
+	const float x = controller.move ? controller.stickX : 0.0f;
+	const float y = (keyboardForward ? 1.0f : 0.0f) + (controller.move ? controller.stickY : 0.0f);
+	const bool moving = vSpeed_Flag && (x != 0.0f || y != 0.0f);
+	if (moving)
+	{
+		float forwardX, forwardY;
+		GetFlightCameraHeading(forwardX, forwardY);
+		const float directionX = forwardX * y + forwardY * x;
+		const float directionY = forwardY * y - forwardX * x;
+		SetFlightHorizontalVelocity(vehicle, GetFlightSpeed(vehicleSpeed), directionX, directionY);
+		// Horizontal steering belongs to Speed, independently of hover/Fly.
+		SetLevelVehicleHeading(matrix, directionX, directionY);
+		*(float*)(vehicle + 0x88) = 0.0f;
+		*(float*)(vehicle + 0x8C) = 0.0f;
+		*(float*)(vehicle + 0x90) = 0.0f;
+	}
+	else if (vehicleSpeedMovementApplied || (vSpeed_Flag && controllerVehicleFlyActive))
+		SetFlightHorizontalVelocity(vehicle, 0.0f, 0.0f, 0.0f);
+	vehicleSpeedMovementApplied = moving;
 }
 
 void VehicleFly_Function()
 {
-	float currentSpeed = vehicleSpeed;   // for coords
-	//float speed2{ 0.02f };  // for z vel
-	uintptr_t vehicleX = mem::FindAddress(moduleBase + 0x53CFB88, { 0x18, 0x30 });
-	uintptr_t vehicleY = mem::FindAddress(moduleBase + 0x53CFB88, { 0x18, 0x34 });
-	uintptr_t vehicleZ = mem::FindAddress(moduleBase + 0x53CFB88, { 0x18, 0x38 });
-	uintptr_t VehicleVelocityZ = mem::FindAddress(moduleBase + 0x53CFB88, { 0x84 });
-	uintptr_t Yaw_VectorX = mem::FindAddress(moduleBase + 0x50695B0, { });
-	uintptr_t Yaw_VectorY = mem::FindAddress(moduleBase + 0x50695B4, { });
-	
-	if (GetAsyncKeyState('T') & 0x8000)  // Speed up
+	const uintptr_t vehicle = GetOccupiedPlayerVehicle();
+	const uintptr_t matrix = vehicle ? *(uintptr_t*)(vehicle + 0x18) : 0;
+	if (!matrix)
 	{
-		currentSpeed = vehicleSpeed * 2.0f;
-		//speed2 = 0.25f;
+		ResetControllerVehicleFlight(); // Exited: restore gravity on the old car.
+		return;
 	}
-	else if (GetAsyncKeyState('G') & 0x8000)  // Slow down
+	const float z = *(float*)(matrix + 0x38);
+	if (controllerVehicleFlight.vehicle != vehicle ||
+		(controllerVehicleFlight.hovering && vehicleFlightGravity.entity != vehicle))
 	{
-		currentSpeed = vehicleSpeed / 2.0f;
+		ResetControllerVehicleFlight();
+		controllerVehicleFlight.vehicle = vehicle;
+		controllerVehicleFlight.lastZ = z;
 	}
-
-	if (GetAsyncKeyState(VK_LSHIFT) & 0x8000)  // Forwards
+	const FlyControllerInput controller = GetFlyControllerInput();
+	const bool up = (GetAsyncKeyState(VK_SPACE) & 0x8000) || (controller.move && controller.ascend);
+	const bool down = (GetAsyncKeyState(VK_CAPITAL) & 0x8000) || (controller.move && controller.descend);
+	bool groundContact = VehicleHasWheelContact(vehicle);
+	// Other vehicle types: confirm that native collision stopped descent,
+	// rather than treating every wall contact as a landing.
+	const bool blockedDown = controllerVehicleFlight.descending &&
+		(*(DWORD*)(vehicle + 0x78) & 0x200) &&
+		std::fabs(z - controllerVehicleFlight.lastZ) < 0.01f &&
+		std::fabs(*(float*)(vehicle + 0x84)) < 0.02f;
+	const ULONGLONG now = GetTickCount64();
+	if (blockedDown)
 	{
-		if (vehicleX && vehicleY && Yaw_VectorX && Yaw_VectorY)
-		{
-			float vectorx = *(float*)(uintptr_t)Yaw_VectorX;
-			float vectory = *(float*)(uintptr_t)Yaw_VectorY;
-
-			float posx = *(float*)(uintptr_t)(vehicleX);
-			float posy = *(float*)(uintptr_t)(vehicleY);
-
-			*(float*)((uintptr_t)vehicleX) = posx + currentSpeed * vectorx;
-			*(float*)((uintptr_t)vehicleY) = posy + currentSpeed * vectory;
-		}
+		if (!controllerVehicleFlight.descentBlockedSince)
+			controllerVehicleFlight.descentBlockedSince = now;
+		groundContact |= now - controllerVehicleFlight.descentBlockedSince >= 120;
 	}
-	
-	if (VehicleVelocityZ)
+	else controllerVehicleFlight.descentBlockedSince = 0;
+	controllerVehicleFlight.lastZ = z;
+	if (down && !up && groundContact)
 	{
-		float velz = *(float*)((uintptr_t)VehicleVelocityZ);
-		if (velz < 0)
-		{
-			*(float*)((uintptr_t)VehicleVelocityZ) = velz * 0;  // makes vehicle float
-		}
+		controllerVehicleFlight.hovering = false;
+		controllerVehicleFlight.landed = true;
+		controllerVehicleFlight.descending = false;
+		controllerVehicleFlyActive = false;
+		ReleaseFlightGravity(vehicleFlightGravity);
+		return; // Held D-pad Down cannot repeatedly force a grounded car down.
 	}
-
-	if (GetAsyncKeyState(VK_SPACE) & 0x8000)  // Upwards
+	if (up)
 	{
-		if (vehicleZ)
-		{
-			float posz = *(float*)((uintptr_t)vehicleZ);
-			*(float*)((uintptr_t)vehicleZ) = posz + currentSpeed;
-		}
+		controllerVehicleFlight.landed = false;
+		controllerVehicleFlight.hovering = true;
 	}
-
-	if (GetAsyncKeyState(VK_CAPITAL) & 0x8000)  // Downwards
+	if (controllerVehicleFlight.landed && down && !up)
 	{
-		if (VehicleVelocityZ)
-		{
-			float velz = *(float*)((uintptr_t)VehicleVelocityZ);
-			*(float*)((uintptr_t)VehicleVelocityZ) = velz - currentSpeed;
-		}
+		controllerVehicleFlyActive = false;
+		ReleaseFlightGravity(vehicleFlightGravity);
+		return;
 	}
+	controllerVehicleFlyActive = up || controllerVehicleFlight.hovering ||
+		(down && !controllerVehicleFlight.landed);
+	if (!controllerVehicleFlyActive)
+	{
+		ReleaseFlightGravity(vehicleFlightGravity);
+		controllerVehicleFlight.descending = false;
+		return; // Normal grounded driving when no flight input is held.
+	}
+	if (!HoldFlightGravity(vehicleFlightGravity, vehicle))
+	{
+		controllerVehicleFlyActive = false;
+		return;
+	}
+	const float speed = GetFlightSpeed(vehicleSpeed);
+	const float directionX = *(float*)(vehicle + 0x7C);
+	const float directionY = *(float*)(vehicle + 0x80);
+	if (vSpeed_Flag && directionX * directionX + directionY * directionY > 0.0001f)
+		SetLevelVehicleHeading(matrix, directionX, directionY);
+	else SetLevelVehicleHeading(matrix, *(float*)(matrix + 0x10), *(float*)(matrix + 0x14));
+	// Use the selected vertical speed until the ground is close.
+	const float downSpeed = down && !up ? GetVehicleDescentSpeed(vehicle, matrix, speed) : speed;
+	*(float*)(vehicle + 0x84) = up ? speed : (down ? -downSpeed : 0.0f);
+	controllerVehicleFlight.descending = down && !up;
 }
 
 float XPos = 0.0f;
@@ -2481,10 +2801,10 @@ void SetupGameHooks()
 	JumpBack6 = module_address6 + 15; // Address + length
 	TRAINER_LOG_BOOL("Far_Hook FreeCursor", Far_Hook((void*)module_address6, (void*)FreeCursor, 15));
 	
-	// Freeze Rotation (top of function) hook
+	// Freeze vehicle rotation only while controller vehicle fly is active
 	uintptr_t module_address7 = moduleBase + 0x115DE40;
 	JumpBack7 = module_address7 + 15; // Address + length
-	TRAINER_LOG_BOOL("Far_Hook FreezeRotation", Far_Hook((void*)module_address7, (void*)FreezeRotation, 15));
+	TRAINER_LOG_BOOL("Far_Hook VehicleFlyRotation", Far_Hook((void*)module_address7, (void*)VehicleFlyRotation, 15));
 
 	// For calling functions from the Main Thread (find what accessed GameObject)
 	uintptr_t module_address8 = moduleBase + 0x1175A50;
@@ -2772,6 +3092,27 @@ __declspec(align(32)) ImVec4 secondary_color(0, 0, 0, 0);
 
 void OrderStuff()
 {
+	if (Detach_ImGui)
+	{
+		ReleaseFlightGravity(playerFlightGravity);
+		ResetControllerVehicleFlight();
+		flightCleanupComplete.store(true);
+		return;
+	}
+	static ULONGLONG lastFlightUpdate = 0;
+	const ULONGLONG flightNow = GetTickCount64();
+	if (flightNow - lastFlightUpdate >= 8)
+	{
+		lastFlightUpdate = flightNow;
+		if (!pFly_Flag)
+		{
+			ReleaseFlightGravity(playerFlightGravity);
+		}
+		VehicleSpeed_Function();
+		if (vFly_Flag) VehicleFly_Function();
+		else ResetControllerVehicleFlight();
+	}
+
 	if (giveweapon_counter > 0)
 	{
 		Grant_Player_Weapon(weapontogive);  // give individual weapon
@@ -3064,9 +3405,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 	{
 		if (GetAsyncKeyState(VK_NUMPAD6) & 0x8000) {
 			if (!num6Last) {
-				pFly_Flag = !pFly_Flag;  // Player Fly/No Clip hotkey
+				pSpeed_Flag = !pSpeed_Flag;  // Player Speed hotkey
 
-				PlayToggleSound(pFly_Flag);
+				PlayToggleSound(pSpeed_Flag);
 				num6Last = true;
 			}
 		}
@@ -3082,9 +3423,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 	{
 		if (GetAsyncKeyState(VK_NUMPAD7) & 0x8000) {
 			if (!num7Last) {
-				vFly_Flag = !vFly_Flag;  // Vehicle Fly/No Clip hotkey
+				vSpeed_Flag = !vSpeed_Flag;  // Vehicle Speed hotkey
 
-				PlayToggleSound(vFly_Flag);
+				PlayToggleSound(vSpeed_Flag);
 				num7Last = true;
 			}
 		}
@@ -3203,16 +3544,6 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 	else {
 		f6Last = false;
 		f7Last = false;
-	}
-
-	if (pFly_Flag)
-	{
-		PlayerFly_Function();
-	}
-
-	if (vFly_Flag)
-	{
-		VehicleFly_Function();
 	}
 
 	fontManager.UpdateFont(ImGui::GetIO());
@@ -3516,15 +3847,16 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 				if (ImGui::BeginTabItem("Fly/Teleport"))
 				{
-					if (ImGui::Checkbox("Player Fly/No Clip", &pFly_Flag))
-					{
-						PlayToggleSound(pFly_Flag);
-					}
+					if (ImGui::Checkbox("Player Speed", &pSpeed_Flag))
+						PlayToggleSound(pSpeed_Flag);
 					ImGui::SameLine();
-					HelpMarker("Player Fly/No Clip controls: \nForwards - Left Shift key\nUpwards - Q key\nDownwards - Caps Lock key\nSpeed up - T key\nSlow down - G key\n\nBest not to be moving player when launching yourself Upwards from ground because it adds momentum and messes with the camera. Afterwards, once you are successfully in the air, you can use the hotkeys simultaneously to your liking. Don't use during in-game cutscenes or you can get stuck.");
+					HelpMarker("Horizontal movement. Enable Player Fly separately to float and move vertically.\n\nKeyboard:\nhold Left Shift and control direction with mouse\nT - Speed up\nG - Slow down\n\nController:\nhold A and control direction with left stick");
 					align_text("Numpad 6", ImGui::GetContentRegionAvail().x);
-
-					if (pFly_Flag)
+					if (ImGui::Checkbox("Player Fly", &pFly_Flag))
+						PlayToggleSound(pFly_Flag);
+					ImGui::SameLine();
+					HelpMarker("Float and move vertically. Enable Player Speed separately for horizontal movement.\n\nKeyboard:\nSpace - Upwards\nCaps Lock - Downwards\nT - Speed up\nG - Slow down\n\nController:\nRB - Upwards\nD-pad down - Downwards");
+					if (pSpeed_Flag || pFly_Flag)
 					{
 						ImGui::Text("Player Speed Modifier");
 						ImGui::SameLine();
@@ -3532,15 +3864,16 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						ImGui::SliderFloat("##PlayerSpeedSlider", &playerSpeed, 0.05f, 3.0f, "%.2f");
 					}
 
-					if (ImGui::Checkbox("Vehicle Fly/No Clip", &vFly_Flag))
-					{
-						PlayToggleSound(vFly_Flag);
-					}
+					if (ImGui::Checkbox("Vehicle Speed", &vSpeed_Flag))
+						PlayToggleSound(vSpeed_Flag);
 					ImGui::SameLine();
-					HelpMarker("Vehicle Fly/No Clip controls: \nForwards - Left Shift key\nUpwards - Spacebar key\nDownwards - Caps Lock key\nSpeed up - T key\nSlow down - G key\n\nBest not to be moving vehicle when launching yourself Upwards from ground because it adds momentum and messes with the camera. Afterwards, once you are successfully in the air, you can use the hotkeys simultaneously to your liking. Use with Freeze Vehicle Rotation to do missions more easily. Don't use during in-game cutscenes or you can get stuck. Also, I know it says No-Clip, but it can act a bit wonky if you go through buildings, so try not to do that too much.");
+					HelpMarker("Horizontal movement. Enable Vehicle Fly separately to float and move vertically.\n\nKeyboard:\nhold Left Shift and control direction with mouse\nT - Speed up\nG - Slow down\n\nController:\nhold A and control direction with left stick");
 					align_text("Numpad 7", ImGui::GetContentRegionAvail().x);
-
-					if (vFly_Flag)
+					if (ImGui::Checkbox("Vehicle Fly", &vFly_Flag))
+						PlayToggleSound(vFly_Flag);
+					ImGui::SameLine();
+					HelpMarker("Float and move vertically. Enable Vehicle Speed separately for horizontal movement.\n\nKeyboard:\nSpace - Upwards\nCaps Lock - Downwards\nT - Speed up\nG - Slow down\n\nController:\nhold A with RB to go upwards\nhold A with D-pad down to go downwards");
+					if (vSpeed_Flag || vFly_Flag)
 					{
 						ImGui::Text("Vehicle Speed Modifier");
 						ImGui::SameLine();
@@ -3548,13 +3881,6 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						ImGui::SliderFloat("##VehicleSpeedSlider", &vehicleSpeed, 0.05f, 3.0f, "%.2f");
 					}
 
-					if (ImGui::Checkbox("Freeze Vehicle Rotation", &rotation_Flag))
-					{
-						PlayToggleSound(rotation_Flag);
-					}
-					ImGui::SameLine();
-					HelpMarker("Use this with Vehicle Fly/No-Clip so you can do missions like Paramedic, Taxi etc. more easily.");
-					
 					if (ImGui::Button("Save Location"))
 					{
 						SaveLocation();
@@ -3895,7 +4221,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 	mainRenderTargetView = nullptr;
 
 	const auto result = TRAINER_LOG_STATUS("Original Present", p_present(p_swap_chain, sync_interval, flags));
-	if (Detach_ImGui)
+	if (Detach_ImGui && flightCleanupComplete.load())
 		Shutdown();
 	return result;
 }
@@ -4034,6 +4360,14 @@ int WINAPI mainthread()
 		return 1;
 	}
 
+	if (TRAINER_LOG_STATUS("MH_CreateHook FlightPlayerProcessControl",
+		MH_CreateHook((void*)(moduleBase + 0x124EAF0), &FlightPlayerProcessControl,
+			reinterpret_cast<void**>(&originalPlayerProcessControl))) != MH_OK)
+	{
+		MH_Uninitialize();
+		return 1;
+	}
+
 	SetupGameHooks();
     TrainerLog::Write("Existing game hook setup completed.");
     TrainerLog::Flush();
@@ -4044,7 +4378,7 @@ int WINAPI mainthread()
 
 	TrainerLog::Ready();
 
-    while (true)
+    while (!Detach_ImGui.load())
 	{
         TrainerLog::Heartbeat();
 		if (GetAsyncKeyState(VK_MENU) & 0x8000 && GetAsyncKeyState(VK_END) & 0x8000)
@@ -4054,6 +4388,7 @@ int WINAPI mainthread()
 		}
 		Sleep(10);
 	}
+	return 0;
 }
 
 

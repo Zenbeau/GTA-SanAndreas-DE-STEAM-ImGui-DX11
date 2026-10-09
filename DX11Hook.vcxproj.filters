@@ -22,6 +22,9 @@
     <Filter Include="Assets">
       <UniqueIdentifier>{F496CFDF-EBE9-5E9D-AF66-B07E38551502}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Source Files\asm">
+      <UniqueIdentifier>{4CB3AB0B-4171-434C-A79A-E11B5DA1790B}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="ext\ImGui\imgui.cpp">
@@ -103,38 +106,38 @@
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <MASM Include="src\FreeCursor.asm">
-      <Filter>Source Files</Filter>
+    <MASM Include="src\asm\FreeCursor.asm">
+      <Filter>Source Files\asm</Filter>
     </MASM>
-    <MASM Include="src\MainThread3.asm">
-      <Filter>Source Files</Filter>
+    <MASM Include="src\asm\MainThread3.asm">
+      <Filter>Source Files\asm</Filter>
     </MASM>
-    <MASM Include="src\MissionTimer.asm">
-      <Filter>Source Files</Filter>
+    <MASM Include="src\asm\MissionTimer.asm">
+      <Filter>Source Files\asm</Filter>
     </MASM>
-    <MASM Include="src\OHK_Armor.asm">
-      <Filter>Source Files</Filter>
+    <MASM Include="src\asm\OHK_Armor.asm">
+      <Filter>Source Files\asm</Filter>
     </MASM>
-    <MASM Include="src\OHK_Health.asm">
-      <Filter>Source Files</Filter>
+    <MASM Include="src\asm\OHK_Health.asm">
+      <Filter>Source Files\asm</Filter>
     </MASM>
-    <MASM Include="src\PickupCoords.asm">
-      <Filter>Source Files</Filter>
+    <MASM Include="src\asm\PickupCoords.asm">
+      <Filter>Source Files\asm</Filter>
     </MASM>
-    <MASM Include="src\WaypointCoords.asm">
-      <Filter>Source Files</Filter>
+    <MASM Include="src\asm\WaypointCoords.asm">
+      <Filter>Source Files\asm</Filter>
     </MASM>
-    <MASM Include="src\Godmode.asm">
-      <Filter>Source Files</Filter>
+    <MASM Include="src\asm\Godmode.asm">
+      <Filter>Source Files\asm</Filter>
     </MASM>
-    <MASM Include="src\InfAmmo.asm">
-      <Filter>Source Files</Filter>
+    <MASM Include="src\asm\InfAmmo.asm">
+      <Filter>Source Files\asm</Filter>
     </MASM>
-    <MASM Include="src\Wanted.asm">
-      <Filter>Source Files</Filter>
+    <MASM Include="src\asm\Wanted.asm">
+      <Filter>Source Files\asm</Filter>
     </MASM>
-    <MASM Include="src\XYZ_Rotation.asm">
-      <Filter>Source Files</Filter>
+    <MASM Include="src\asm\XYZ_Rotation.asm">
+      <Filter>Source Files\asm</Filter>
     </MASM>
   </ItemGroup>
   <ItemGroup>

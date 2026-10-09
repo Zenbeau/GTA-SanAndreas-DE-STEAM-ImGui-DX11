@@ -195,20 +195,20 @@
     <ClInclude Include="ext\MinHook\MinHook.h" />
   </ItemGroup>
   <ItemGroup>
-    <MASM Include="src\FreeCursor.asm" />
-    <MASM Include="src\MainThread3.asm" />
-    <MASM Include="src\MissionTimer.asm" />
-    <MASM Include="src\OHK_Armor.asm" />
-    <MASM Include="src\OHK_Health.asm" />
-    <MASM Include="src\PickupCoords.asm" />
-    <MASM Include="src\WaypointCoords.asm" />
-    <MASM Include="src\Godmode.asm">
+    <MASM Include="src\asm\FreeCursor.asm" />
+    <MASM Include="src\asm\MainThread3.asm" />
+    <MASM Include="src\asm\MissionTimer.asm" />
+    <MASM Include="src\asm\OHK_Armor.asm" />
+    <MASM Include="src\asm\OHK_Health.asm" />
+    <MASM Include="src\asm\PickupCoords.asm" />
+    <MASM Include="src\asm\WaypointCoords.asm" />
+    <MASM Include="src\asm\Godmode.asm">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">false</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </MASM>
-    <MASM Include="src\InfAmmo.asm" />
-    <MASM Include="src\Wanted.asm" />
-    <MASM Include="src\XYZ_Rotation.asm" />
+    <MASM Include="src\asm\InfAmmo.asm" />
+    <MASM Include="src\asm\Wanted.asm" />
+    <MASM Include="src\asm\XYZ_Rotation.asm" />
   </ItemGroup>
   <ItemGroup>
     <Media Include="ext\assets\cheat_off.wav" />
