@@ -1,9 +1,12 @@
 #pragma once
 #include <cstdint>
+#include <atomic>
+#include <Windows.h>
 
 extern "C"
 {
     extern uintptr_t moduleBase;
+
     
     // Godmode
     extern bool godmode_Flag;
@@ -42,12 +45,6 @@ extern "C"
     extern bool ShowMenu;
     extern uintptr_t JumpBack6;
 
-    // Vehicle fly rotation hook
-    extern bool vFly_Flag;
-    extern bool controllerVehicleFlyActive;
-    extern uintptr_t JumpBack7;
-    extern uintptr_t conditionaljumpC;
-
     // Main Thread
     extern uintptr_t JumpBack8;
 
@@ -71,15 +68,17 @@ extern "C"
     void Waypoints();
     void MissionTimer();
     void FreeCursor();
-    void VehicleFlyRotation();
     void MainThread3();
     void OrderStuff();
     void PickupCoords();
 }
 
+// Shared trainer state and player lookup defined in Main.cpp.
+extern HWND window;
+extern bool ShowMenu;
+extern std::atomic<bool> Detach_ImGui;
+uintptr_t Get_Player_Object();
 
 
-
-
-
-
+// Disables cheat shortcuts and movement controls, preserving menu/unload access.
+extern std::atomic<bool> disableAllHotkeys;
